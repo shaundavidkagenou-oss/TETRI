@@ -88,9 +88,31 @@ def doctor() -> int:
     windows = K.list_windows()
     print(f"windows visible : {len(windows)}")
     for w in windows[:12]:
-        print(f"   - {w.title[:50]!r} {w.rect.w}x{w.rect.h} at {w.rect.x},{w.rect.y}")
+        mark = " (this overlay)" if K.looks_like_self(w.title) else ""
+        print(f"   - {w.title[:50]!r} {w.rect.w}x{w.rect.h} at {w.rect.x},{w.rect.y}{mark}")
 
     from tetribot import config as cfg
+
+    data = cfg.load()
+    target = K.find_window(str(data.get("window_title") or ""),
+                           list(data.get("window_keywords") or []))
+    if target is None:
+        print("key target      : none found - the bot will just type into whatever "
+              "has the keyboard")
+    else:
+        print(f"key target      : {target.title[:50]!r} (wid={target.wid})")
+    active = K.active_window()
+    print(f"focused window  : {active[:50]!r}" if active else "focused window  : unknown")
+    rect = cfg.board_rect(data)
+    if rect is not None:
+        overlay = active or ""
+        inside = (
+            "yes - the overlay would screenshot itself!"
+            if K.looks_like_self(overlay)
+            else "no"
+        )
+        print(f"saved board rect: {rect.w}x{rect.h} at {rect.x},{rect.y}")
+        print(f"  overlay on top: {inside}")
 
     print(f"config file     : {cfg.CONFIG_PATH} ({'exists' if cfg.CONFIG_PATH.exists() else 'not saved yet'})")
     print("-" * 52)

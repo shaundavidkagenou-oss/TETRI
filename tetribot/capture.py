@@ -10,7 +10,7 @@ from __future__ import annotations
 import time
 from typing import Optional, Tuple
 
-from PIL import Image
+from PIL import Image, ImageGrab
 
 from .vision import Rect
 
@@ -26,12 +26,15 @@ except Exception:  # pragma: no cover
 class Capture:
     """Grabs rectangles of the screen."""
 
-    def __init__(self) -> None:
+    def __init__(self, prefer_pillow: bool = False) -> None:
         self._sct = None
-        if HAVE_MSS:
+        self.last_backend = "none"
+        self.last_error = ""
+        if HAVE_MSS and not prefer_pillow:
             try:  # pragma: no cover - needs a display
                 self._sct = _mss.mss()
-            except Exception:
+            except Exception as exc:
+                self.last_error = str(exc)[:200]
                 self._sct = None
 
     # -- geometry ---------------------------------------------------------
@@ -54,12 +57,23 @@ class Capture:
                 shot = self._sct.grab(
                     {"left": rect.x, "top": rect.y, "width": rect.w, "height": rect.h}
                 )
+                self.last_backend = "mss"
                 return Image.frombytes("RGB", shot.size, shot.bgra, "raw", "BGRX")
-            except Exception:
-                pass
+            except Exception as exc:
+                self.last_error = str(exc)[:200]
+                # mss broke (e.g. the display changed): fall through to Pillow
+                try:
+                    self._sct.close()
+                except Exception:
+                    pass
+                self._sct = None
         try:
-            return Image.grab(bbox=(rect.x, rect.y, rect.right, rect.bottom)).convert("RGB")
-        except Exception:
+            image = ImageGrab.grab(bbox=(rect.x, rect.y, rect.right, rect.bottom))
+            self.last_backend = "pillow"
+            return image.convert("RGB")
+        except Exception as exc:
+            self.last_error = str(exc)[:200]
+            self.last_backend = "none"
             return None
 
     def grab_full(self) -> Optional[Image.Image]:
@@ -99,6 +113,9 @@ def probe() -> Tuple[bool, str]:
     img = cap.grab_full()
     took = time.time() - started
     if img is None:
-        return False, "screen capture failed (permissions?)"
-    backend = "mss" if HAVE_MSS and cap._sct is not None else "Pillow ImageGrab"
-    return True, f"{backend}: grabbed {img.width}x{img.height} in {took*1000:.0f} ms"
+        detail = f" ({cap.last_error})" if cap.last_error else ""
+        return False, f"screen capture failed{detail}"
+    return True, (
+        f"{cap.last_backend}: grabbed {img.width}x{img.height} in {took*1000:.0f} ms"
+        + (f"  ({cap.last_error})" if cap.last_error else "")
+    )

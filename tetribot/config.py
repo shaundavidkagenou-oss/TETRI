@@ -26,12 +26,14 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "window_title": "",               # substring of the game window title
     "window_keywords": ["tetris", "tetri", "tetr.io", "jstris", "block"],
     "auto_focus": True,
+    "raise_window": False,            # never steal focus unless asked
     "topmost": True,
     "overlay_alpha": 0.22,
     "overlay_geometry": "460x300+80+80",
     "overlay_scale": 1.35,            # board preview size multiplier
     "show_debug_grid": False,
-    "capture_rate": 60,               # target reads per second
+    "capture_rate": 60,
+    "prefer_mss": False,              # Wayland/locked-down compositors often need the Pillow path               # target reads per second
 }
 
 

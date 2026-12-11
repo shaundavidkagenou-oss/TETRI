@@ -67,7 +67,7 @@ class OverlayApp:
     def __init__(self, root: tk.Tk, settings: Optional[Dict] = None) -> None:
         self.root = root
         self.settings = settings or cfg.load()
-        self.capture = Capture()
+        self.capture = Capture(prefer_pillow=not bool(self.settings.get("prefer_mss", False)))
         self.bot: Optional[TetrisBot] = None
 
         self.drag_mode: Optional[str] = None
@@ -81,6 +81,8 @@ class OverlayApp:
         self._expanded_geometry: Optional[str] = None
         self._tk_image: Optional[ImageTk.PhotoImage] = None
         self._last_preview_at = 0.0
+        self._warned_rect: Optional[tuple] = None
+        self.compact_bar: Optional[tk.Frame] = None
 
         self._style()
         self._build_window()
@@ -140,11 +142,12 @@ class OverlayApp:
             pass
 
     def _restore_geometry(self) -> None:
-        value = str(self.settings.get("overlay_geometry") or "460x300+80+80")
+        value = str(self.settings.get("overlay_geometry") or "800x620+80+60")
         rect = geom.parse_geometry(value)
         if rect is None:
-            rect = Rect(80, 80, 460, 300)
+            rect = Rect(80, 60, 800, 620)
         self.root.geometry(geom.geometry_string(rect))
+        self.root.update_idletasks()
 
     # ------------------------------------------------------------------
     # Widgets
@@ -201,6 +204,50 @@ class OverlayApp:
             controls, text="", style="Muted.TLabel", wraplength=186, justify="left"
         )
         self.level_blurb.pack(fill="x", pady=(0, 6))
+
+        self.tolerance_var = tk.DoubleVar(value=float(self.settings.get("tolerance", 42.0)))
+        tol_row = ttk.Frame(controls, style="TFrame")
+        tol_row.pack(fill="x", pady=(0, 4))
+        ttk.Label(tol_row, text="Sensitivity", style="Muted.TLabel").pack(side="left")
+        self.tolerance_label = ttk.Label(
+            tol_row, text=f"{self.tolerance_var.get():.0f}", style="Muted.TLabel"
+        )
+        self.tolerance_label.pack(side="right")
+        self.tolerance_scale = tk.Scale(
+            controls,
+            from_=16,
+            to=90,
+            orient="horizontal",
+            variable=self.tolerance_var,
+            showvalue=False,
+            bg=BG,
+            fg=MUTED,
+            troughcolor=PANEL_HI,
+            highlightthickness=0,
+            bd=0,
+            sliderlength=14,
+            width=8,
+            command=self._on_tolerance_changed,
+        )
+        self.tolerance_scale.pack(fill="x", pady=(0, 6))
+
+        self.raise_var = tk.BooleanVar(value=bool(self.settings.get("raise_window", False)))
+        self.raise_check = tk.Checkbutton(
+            controls,
+            text="Bring game window to front",
+            variable=self.raise_var,
+            command=self._on_raise_changed,
+            bg=BG,
+            fg=MUTED,
+            activebackground=BG,
+            activeforeground=FG,
+            selectcolor=PANEL_HI,
+            highlightthickness=0,
+            bd=0,
+            font=("Segoe UI", 8),
+            anchor="w",
+        )
+        self.raise_check.pack(fill="x", pady=(0, 2))
 
         self.detect_btn = ttk.Button(
             controls, text="Detect game window", command=self.on_detect_game
@@ -296,8 +343,10 @@ class OverlayApp:
             r.bind(seq.replace("<", "<Shift-"), lambda e, dx=dx, dy=dy: self._resize(dx * 8, dy * 8))
 
     def _on_configure(self, _event=None) -> None:
+        # NB: only *reposition* the grips.  This used to rebuild the compact
+        # bar (a new Frame + 4 widgets) on every <Configure>, i.e. hundreds of
+        # abandoned widgets per drag-resize, which made the desktop stutter.
         self._place_grips()
-        self._build_compact_bar()
         try:
             self.geometry_label.configure(
                 text=f"{self.root.winfo_width()}x{self.root.winfo_height()}"
@@ -383,8 +432,12 @@ class OverlayApp:
     # Preview + HUD
     # ------------------------------------------------------------------
     def _tick_preview(self) -> None:
-        self._update_preview()
-        self._preview_job = self.root.after(350, self._tick_preview)
+        # While playing, the compact bar shows status only: a second screen
+        # grab of the same rectangle twice a second is pure waste and shows
+        # up as desktop stutter.
+        if not self._compact:
+            self._update_preview()
+        self._preview_job = self.root.after(500, self._tick_preview)
 
     def _tick_hud(self) -> None:
         self._update_hud()
@@ -513,6 +566,8 @@ class OverlayApp:
     # Compact mode (the overlay must not cover the board while playing)
     # ------------------------------------------------------------------
     def _build_compact_bar(self) -> None:
+        if getattr(self, "compact_bar", None) is not None:
+            return
         bar = tk.Frame(self.root, bg=BG)
         self.compact_bar = bar
         self.compact_title = ttk.Label(bar, text="TETRI BOT", style="Title.TLabel")
@@ -579,7 +634,7 @@ class OverlayApp:
         self.level_blurb.configure(text=E.LEVELS[key].blurb)
         self.level_box.configure(foreground=LEVEL_COLORS.get(key, FG))
         if self.bot is not None:
-            self.bot.set_level(key)
+            self.bot.apply_settings(level=key)
 
     # ------------------------------------------------------------------
     # Bot lifecycle
@@ -603,11 +658,28 @@ class OverlayApp:
                     window_keywords=list(self.settings.get("window_keywords") or []),
                     auto_focus=bool(self.settings.get("auto_focus", True)),
                     capture_rate=int(self.settings.get("capture_rate", 60)),
+                    raise_window=bool(self.settings.get("raise_window", False)),
                 ),
                 capture=self.capture,
             )
         self.bot.config.board_rect = self.board_rect()
         return self.bot
+
+    def _on_tolerance_changed(self, _value=None) -> None:
+        value = float(self.tolerance_var.get())
+        self.settings["tolerance"] = value
+        try:
+            self.tolerance_label.configure(text=f"{value:.0f}")
+        except Exception:
+            pass
+        if self.bot is not None:
+            self.bot.apply_settings(tolerance=value)
+
+    def _on_raise_changed(self) -> None:
+        value = bool(self.raise_var.get())
+        self.settings["raise_window"] = value
+        if self.bot is not None:
+            self.bot.apply_settings(raise_window=value)
 
     def on_detect_game(self) -> None:
         self.status_label.configure(text="looking for the game window…", foreground=MUTED)
@@ -622,7 +694,9 @@ class OverlayApp:
             return
         self.window_label.configure(text=f"window: {info.title[:34]}")
         self.settings["window_title"] = info.title
-        K.focus_window(info)
+        # Deliberately *no* focus call here: detecting the window must not
+        # throw the user out of whatever they are doing.  The keyboard is
+        # handed over when the bot starts (and only if we own it).
         try:
             from .ui.detect import detect_board_rect, snap_to_window
 
@@ -643,11 +717,19 @@ class OverlayApp:
             )
             return
         self.status_label.configure(
-            text=f"focused {info.title[:30]} — drag the frame over the board", foreground=FG
+            text=f"found {info.title[:30]} — drag the frame over the board", foreground=FG
         )
 
     def on_calibrate(self) -> None:
         bot = self._ensure_bot()
+        if bot.running:
+            bot.request_calibration()
+            self.settings["background"] = None
+            self.status_label.configure(
+                text="re-calibrating colours (keep the board empty for a moment)",
+                foreground=WARN,
+            )
+            return
         colors = bot.calibrate_background()
         if not colors:
             self.status_label.configure(text="calibration failed (no screen?)", foreground=DANGER)
@@ -656,16 +738,71 @@ class OverlayApp:
         self.status_label.configure(text=f"empty cell colour: {colors[0]}", foreground=ACCENT)
         self._update_preview(force=True)
 
+    def _preflight(self) -> Optional[str]:
+        """Check the bot can see and understand the board before playing.
+
+        Returns an error message, or None when everything looks usable.
+        """
+        bot = self._ensure_bot()
+        bot.config.board_rect = self.board_rect()
+        shot = self.capture.grab(bot.config.board_rect)
+        if shot is None:
+            return (
+                "Screen capture is not working.\n\n"
+                "Linux: is this an X11/Xorg session? Wayland blocks screen grabs "
+                "and key presses.\n"
+                "Windows/macOS: allow screen recording for Python."
+            )
+        if not bot.background:
+            bot.calibrate_background()
+        obs = bot.preview()
+        if obs is None:
+            return "Could not read the board area at all."
+        filled = int(obs.grid.sum())
+        if filled == 0 and obs.piece is None:
+            # Either the board really is empty, or the frame is not on the
+            # board at all / the overlay is sitting on top of it (we would
+            # then be screenshotting ourselves).  The bot would happily press
+            # keys at a board it cannot see, so make it explicit.
+            return (
+                "No blocks found inside the frame.\n\n"
+                "The most common causes:\n"
+                "• the frame is not over the playfield (check the preview)\n"
+                "• the overlay covers the board — start the bot from a bar "
+                "next to the board, not on top of it\n"
+                "• Sensitivity is too low, or the colours were calibrated "
+                "while the board was not empty\n\n"
+                "An empty, freshly started board is fine too — press Start "
+                "again to ignore this warning."
+            )
+        return None
+
     def on_start(self) -> None:
         bot = self._ensure_bot()
         bot.config.board_rect = self.board_rect()
         bot.set_level(self._selected_level())
+        problem = self._preflight()
+        if problem:
+            rect = bot.config.board_rect
+            if self._warned_rect == tuple(rect.to_list()):
+                # Second Start on the same frame: the user says "yes, the
+                # board really is empty / I know what I am doing".
+                self._warned_rect = None
+            else:
+                self._warned_rect = tuple(rect.to_list())
+                messagebox.showerror("TETRI Bot", problem)
+                self.status_label.configure(
+                    text="start cancelled — press Start again to ignore the warning",
+                    foreground=WARN,
+                )
+                return
         if not bot.background:
             bot.calibrate_background()
         if bot.window is None:
             bot.attach_window()
-        if bot.window is not None:
-            K.focus_window(bot.window)
+        # Never yank the user's focus unless they explicitly asked for it.
+        if bot.window is not None and self.settings.get("raise_window", False):
+            K.focus_window(bot.window, raise_window=True)
         if not bot.start():
             messagebox.showerror(
                 "TETRI Bot",
@@ -675,8 +812,21 @@ class OverlayApp:
                 "Windows/macOS: pip install pynput",
             )
             return
+        # The click that started us gave *our* window the keyboard: every key
+        # would land on the overlay and the game would look frozen.  Hand it
+        # back to the game (without raising it over the user's desktop).
+        note = ""
+        if bot.window is None:
+            bot.set_target(K.active_window_info())
+        if getattr(bot.config, "auto_focus", True) and bot.window is not None:
+            if K.set_input_focus(bot.window, raise_window=bool(self.settings.get("raise_window", False))):
+                note = " — keyboard handed to the game"
+            else:
+                note = " — click the game window once so it gets the keyboard"
+        elif bot.window is None:
+            note = " — click the game window once so it gets the keyboard"
         self.status_label.configure(
-            text=f"{bot.level.title} bot running — switch to the game", foreground=ACCENT
+            text=f"{bot.level.title} bot running{note}", foreground=ACCENT
         )
         self.start_btn.configure(state="disabled")
         self.stop_btn.configure(state="normal")

@@ -46,12 +46,12 @@ Then:
 3. Choose a level in the dropdown.
 4. **Save** (writes `~/.tetribot/config.json`, hotkey `Ctrl+S`).
 5. **Start bot** — the overlay shrinks to a slim status bar placed *outside* the
-   board, focuses the game window and starts playing. **Stop** with the
-   bar's button or `Esc`.
+   board and hands the keyboard back to the game window so the key presses
+   land in the game. **Stop** with the bar's button or `Esc`.
 
 If you do not want to align it by hand, press **Detect game window**: it finds
-the Tetris window by title, focuses it and snaps the frame onto the board it
-finds in the screenshot.
+the Tetris window by title and snaps the frame onto the board it finds in the
+screenshot. It never touches the focus, so you stay where you are.
 
 > The overlay must not cover the playfield while the bot runs — it takes screen
 > shots of that exact area. **Start bot** therefore moves it out of the way
@@ -189,9 +189,20 @@ says which one to install. On Linux, Wayland sessions cannot inject keys —
 log into an X11/Xorg session.
 
 **The bot presses keys but the game ignores them**
-The game window is not focused, or the game is fullscreen-exclusive.
-Run windowed, use **Detect game window** to focus it, and check the
+The game window does not own the keyboard. **Start bot** hands the keyboard to
+the game window once (without raising it), but a browser can still keep the
+keyboard in its own address bar or another tab: click once on the playfield,
+then let the bot play. Also make sure the game is windowed rather than
+fullscreen-exclusive and that nothing else is stealing keys. Check the
 `focus:`/`window:` lines of `python main.py --doctor`.
+
+**"Nothing moves" and the desktop is laggy**
+That was a real bug in the first build and is fixed: the loop used to spawn
+`xdotool`/`wmctrl` several times per frame and to re-activate the game window
+on every frame (which is what pulled you out of your browser). The bot now
+queries the window at most every 1.5 s, spawns nothing in the loop, and only
+reclaims the keyboard when *its own overlay* is the focused window. If you are
+still laggy, lower `"capture_rate"`.
 
 **It reads the board wrong (wrong pieces, holes everywhere)**
 1. Re-align the frame tightly around the playfield (no border, no next-piece
@@ -202,6 +213,12 @@ Run windowed, use **Detect game window** to focus it, and check the
    middle half only, which skips the outline.
 4. If your game has a strongly patterned/checkerboard background, calibrate
    twice: `estimate_background` keeps up to three near-identical empty colours.
+
+**"No blocks found inside the frame"**
+You pressed Start while the frame is not over the playfield, or the overlay is
+covering the board (so the bot screenshots itself), or the colours were
+calibrated on a non-empty board. Fix the frame, or use the bar's placement, and
+Start again; pressing Start a second time ignores the warning.
 
 **Overlay cannot be seen / is a black rectangle**
 The compositor does not support window transparency. Set a lower
@@ -236,8 +253,10 @@ Lower it on slow machines; the bot adapts automatically.
 python -m unittest discover -s tests -v
 ```
 
-48 tests: engine (shapes, metrics, line clears, placements, level ordering, key
+70 tests: engine (shapes, metrics, line clears, placements, level ordering, key
 paths), vision (synthetic screenshots, piece splitting, colour calibration),
-the UI geometry/auto-detector, and an **end-to-end test** that runs a fake
-Tetris game, renders it to images, lets the bot read them and presses the keys
-on the fake game — checking the piece lands exactly where the bot planned.
+the UI geometry/auto-detector, focus/lag regression tests (own window never
+targeted, throttled focus checks, no subprocesses in the loop), and an
+**end-to-end test** that runs a fake Tetris game, renders it to images, lets the
+bot read them and presses the keys on the fake game — checking the piece lands
+exactly where the bot planned.

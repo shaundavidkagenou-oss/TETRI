@@ -144,7 +144,50 @@ class OverlayLogicTests(unittest.TestCase):
         app.preview.winfo_width.return_value = 200
         app.preview.winfo_height.return_value = 400
         app.level_var = mock.MagicMock()
+        app._warned_rect = None
+        app.tolerance_var = mock.MagicMock()
+        app.raise_var = mock.MagicMock()
+        app.raise_var.get.return_value = False
         return app
+
+    def test_configure_does_not_rebuild_the_compact_bar(self):
+        app = self.make_app()
+        app._build_compact_bar = mock.MagicMock()
+        for _ in range(20):
+            app._on_configure()
+        app._build_compact_bar.assert_not_called()
+
+    def test_the_keyboard_is_handed_back_to_the_game_on_start(self):
+        app = self.make_app()
+        bot = mock.MagicMock()
+        bot.window = self.overlay.K.WindowInfo(
+            title="tetr.io", rect=self.overlay.Rect(0, 0, 800, 600), wid=22
+        )
+        bot.start.return_value = True
+        app._ensure_bot = lambda: bot
+        app._preflight = lambda: None
+        app.enter_compact = mock.MagicMock()
+        with mock.patch.object(self.overlay.K, "set_input_focus", return_value=True) as focus:
+            app.on_start()
+        focus.assert_called_once()
+        self.assertFalse(focus.call_args.kwargs.get("raise_window"))
+        self.assertIn("keyboard handed to the game",
+                      app.status_label.configure.call_args.kwargs.get("text", ""))
+
+    def test_start_warns_once_then_lets_the_user_continue(self):
+        app = self.make_app()
+        bot = mock.MagicMock()
+        bot.window = None
+        bot.start.return_value = True
+        app._ensure_bot = lambda: bot
+        app._preflight = lambda: "No blocks found inside the frame."
+        app.enter_compact = mock.MagicMock()
+        with mock.patch.object(self.overlay.messagebox, "showerror") as err:
+            app.on_start()          # first press: warn, do not start
+            err.assert_called_once()
+            bot.start.assert_not_called()
+            app.on_start()          # second press on the same frame: go ahead
+        bot.start.assert_called_once()
 
     def test_board_rect_follows_the_window(self):
         app = self.make_app()

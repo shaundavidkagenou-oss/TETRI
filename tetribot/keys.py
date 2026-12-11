@@ -11,6 +11,7 @@ mapped to the right virtual key codes per platform.
 from __future__ import annotations
 
 import platform
+import shutil
 import subprocess
 import time
 from dataclasses import dataclass
@@ -19,6 +20,28 @@ from typing import Dict, List, Optional, Sequence
 from .vision import Rect
 
 SYSTEM = platform.system()
+
+#: Set by the bot while it is playing.  When false, window helpers never raise
+#: or focus windows: stealing focus from another app is rude and, on browser
+#: games, makes the page lose its keyboard target.
+FOCUS_ENABLED = True
+
+#: Which external window tools actually exist (probed once, then cached).
+_TOOL_CACHE: Dict[str, bool] = {}
+
+
+def has_tool(name: str) -> bool:
+    """True when an executable exists on PATH (result cached)."""
+    cached = _TOOL_CACHE.get(name)
+    if cached is not None:
+        return cached
+    found = False
+    try:
+        found = shutil.which(name) is not None
+    except Exception:
+        found = False
+    _TOOL_CACHE[name] = found
+    return found
 
 #: Default layout.  ``swap`` uses ``C`` because that is the most common
 #: hold/next key; TETRI-style browser games often use ``Shift``.
@@ -400,11 +423,27 @@ def _list_windows_macos() -> List[WindowInfo]:
     return [] if not raw else []
 
 
+#: Titles that must never be treated as the game window.
+SELF_TITLES = ("tetri bot", "tetribot")
+
+
+def looks_like_self(title: str) -> bool:
+    text = (title or "").strip().lower()
+    return any(text.startswith(name) for name in SELF_TITLES)
+
+
 def find_window(title_hint: str, keywords: Sequence[str] = ()) -> Optional[WindowInfo]:
-    """Find the most likely game window by title."""
+    """Find the most likely game window by title.
+
+    Our own overlay is filtered out: its title contains "TETRI", and the
+    default keywords contain "tetri", so it used to be picked as the game.
+    The bot then sent its keys to itself and nothing ever moved in the game.
+    """
     hint = (title_hint or "").strip().lower()
     words = [w for w in (keywords or ()) if w]
-    candidates = list_windows()
+    candidates = [w for w in list_windows() if not looks_like_self(w.title)]
+    if hint and looks_like_self(hint):
+        hint = ""
     if not candidates:
         return None
     if hint:
@@ -420,43 +459,86 @@ def find_window(title_hint: str, keywords: Sequence[str] = ()) -> Optional[Windo
     return None
 
 
-def focus_window(info: WindowInfo) -> bool:
-    """Bring a window to the foreground so keys go to it."""
+def focus_window(info: WindowInfo, raise_window: bool = False) -> bool:
+    """Give the window the keyboard focus.
+
+    ``raise_window=False`` (the default) only *activates* the window without
+    forcing it to the front of the stack: enough for keys to arrive, without
+    yanking the user out of whatever they were doing.
+    """
+    if not FOCUS_ENABLED:
+        return False
     if SYSTEM == "Windows" and HAVE_WIN32:
         try:
             u32 = ctypes.windll.user32  # type: ignore[attr-defined]
-            u32.ShowWindow(info.wid, 9)
+            if raise_window:
+                u32.ShowWindow(info.wid, 9)
             u32.SetForegroundWindow(info.wid)
             return True
         except Exception:
             return False
     if SYSTEM == "Linux" and info.wid is not None:
-        for cmd in (
-            ["wmctrl", "-i", "-a", hex(info.wid)],
-            ["xdotool", "windowactivate", str(info.wid)],
-            ["xdotool", "windowfocus", str(info.wid)],
-        ):
+        # X11 first: one round trip, no process spawn.
+        if HAVE_XLIB:
             try:
-                res = subprocess.run(cmd, capture_output=True, timeout=3)
+                disp = _xdisplay.Display()
+                try:
+                    if raise_window:
+                        win_ = disp.create_resource_object("window", info.wid)
+                        win_.configure(stack_mode=X.Above)
+                    # Ask the window manager to activate it (ICCCM / EWMH).
+                    ev = _xlib_protocol_event(disp, info.wid, raise_window)
+                    if not ev:
+                        win_ = disp.create_resource_object("window", info.wid)
+                        win_.set_input_focus(X.RevertToParent, X.CurrentTime)
+                    disp.sync()
+                    return True
+                finally:
+                    disp.close()
+            except Exception:
+                pass
+        commands = []
+        if raise_window and has_tool("wmctrl"):
+            commands.append(["wmctrl", "-i", "-a", hex(info.wid)])
+        if has_tool("xdotool"):
+            commands += [
+                ["xdotool", "windowfocus", "--sync", str(info.wid)],
+                ["xdotool", "windowfocus", str(info.wid)],
+            ]
+        for cmd in commands:
+            try:
+                res = subprocess.run(cmd, capture_output=True, timeout=1)
                 if res.returncode == 0:
                     return True
             except Exception:
                 continue
-        if HAVE_XLIB:
-            try:
-                disp = _xdisplay.Display()
-                win = disp.create_resource_object("window", info.wid)
-                win.set_input_focus(X.RevertToParent, X.CurrentTime)
-                win.configure(stack_mode=X.Above)
-                disp.sync()
-                return True
-            except Exception:
-                return False
     return False
 
 
+def _xlib_protocol_event(disp, wid: int, raise_window: bool) -> bool:
+    """Send the EWMH "activate window" client message (no process spawn)."""
+    try:
+        from Xlib import protocol  # type: ignore
+
+        root = disp.screen().root
+        data = [1, 2, 0, 0, 0] if raise_window else [2, 2, 0, 0, 0]
+        ev = protocol.event.ClientMessage(
+            window=disp.create_resource_object("window", int(wid)),
+            client_type=disp.intern_atom("_NET_ACTIVE_WINDOW"),
+            data=(32, data),
+        )
+        root.send_event(ev, event_mask=X.SubstructureRedirectMask | X.SubstructureNotifyMask)
+        return True
+    except Exception:
+        return False
+
+
 def active_window() -> Optional[str]:
-    """Title of the currently focused window (None when unknown)."""
+    """Title of the currently focused window (None when unknown).
+
+    Uses X11 directly when possible: spawning ``xdotool`` on every call is
+    enough on its own to make a 60 Hz bot loop crawl.
+    """
     if SYSTEM == "Windows" and HAVE_WIN32:
         try:
             hwnd = ctypes.windll.user32.GetForegroundWindow()  # type: ignore[attr-defined]
@@ -465,28 +547,127 @@ def active_window() -> Optional[str]:
             return buf.value
         except Exception:
             return None
-    if SYSTEM == "Linux":
-        for cmd in (["xdotool", "getactivewindow", "getwindowname"],
-                    ["xprop", "-root", "_NET_ACTIVE_WINDOW"]):
+
+    if SYSTEM != "Linux":
+        return None
+
+    if HAVE_XLIB:
+        try:
+            disp = _xdisplay.Display()
             try:
-                res = subprocess.run(cmd, capture_output=True, text=True, timeout=2)
-                if res.returncode == 0 and res.stdout.strip():
-                    return res.stdout.strip()
-            except Exception:
-                continue
-        if HAVE_XLIB:
-            try:
-                disp = _xdisplay.Display()
                 root = disp.screen().root
                 atom = disp.intern_atom("_NET_ACTIVE_WINDOW")
                 prop = root.get_full_property(atom, 0)
                 if prop and prop.value:
                     wid = int(prop.value[0])
-                    win = disp.create_resource_object("window", wid)
-                    return str(win.get_wm_name() or "")
-            except Exception:
-                return None
+                    if wid:
+                        win = disp.create_resource_object("window", wid)
+                        name = win.get_wm_name()
+                        if name:
+                            return str(name)
+                        net = win.get_full_property(disp.intern_atom("_NET_WM_NAME"), 0)
+                        if net and net.value:
+                            value = net.value
+                            return value.decode("utf-8", "replace") if isinstance(value, bytes) else str(value)
+                return ""
+            finally:
+                disp.close()
+        except Exception:
+            pass
+
+    if has_tool("xdotool"):
+        try:
+            res = subprocess.run(
+                ["xdotool", "getactivewindow", "getwindowname"],
+                capture_output=True, text=True, timeout=1,
+            )
+            if res.returncode == 0:
+                return res.stdout.strip()
+        except Exception:
+            pass
     return None
+
+
+def set_input_focus(info: Optional[WindowInfo], raise_window: bool = False) -> bool:
+    """Hand the keyboard to ``info`` without disturbing the window stack.
+
+    The user just clicked *Start* on the overlay, so *our* window owns the
+    keyboard: every injected key would land on the overlay instead of the
+    game.  This moves the keyboard back to the game window.  ``raise_window``
+    stays False unless asked, so the desktop order is untouched.
+    """
+    if info is None or info.wid is None:
+        return False
+    if SYSTEM == "Linux" and HAVE_XLIB:
+        try:
+            disp = _xdisplay.Display()
+            try:
+                win = disp.create_resource_object("window", int(info.wid))
+                if raise_window:
+                    win.configure(stack_mode=X.Above)
+                win.set_input_focus(X.RevertToParent, X.CurrentTime)
+                disp.sync()
+                return True
+            finally:
+                disp.close()
+        except Exception:
+            return focus_window(info, raise_window=raise_window)
+    return focus_window(info, raise_window=raise_window)
+
+
+def active_window_info() -> Optional[WindowInfo]:
+    """The focused window (title + geometry) or None when it cannot be read."""
+    if SYSTEM == "Linux" and HAVE_XLIB:
+        try:
+            disp = _xdisplay.Display()
+            try:
+                root = disp.screen().root
+                prop = root.get_full_property(disp.intern_atom("_NET_ACTIVE_WINDOW"), 0)
+                if not prop or not prop.value:
+                    return None
+                wid = int(prop.value[0])
+                if not wid:
+                    return None
+                win = disp.create_resource_object("window", wid)
+                title = win.get_wm_name() or ""
+                if not title:
+                    net = win.get_full_property(disp.intern_atom("_NET_WM_NAME"), 0)
+                    if net and net.value:
+                        value = net.value
+                        title = (
+                            value.decode("utf-8", "replace")
+                            if isinstance(value, bytes) else str(value)
+                        )
+                geo = win.get_geometry()
+                pos = win.translate_coords(root, 0, 0)
+                return WindowInfo(
+                    title=str(title),
+                    rect=Rect(int(-pos.x), int(-pos.y), int(geo.width), int(geo.height)),
+                    wid=wid,
+                )
+            finally:
+                disp.close()
+        except Exception:
+            pass
+    title = active_window()
+    if not title:
+        return None
+    for info in list_windows():
+        if info.title == title:
+            return info
+    return WindowInfo(title=title, rect=Rect(0, 0, 0, 0))
+
+
+def is_valid_target(info: Optional[WindowInfo], keywords: Sequence[str] = ()) -> bool:
+    """Reject our own overlay (and other obvious non-games) as a key target."""
+    if info is None:
+        return False
+    title = (info.title or "").strip().lower()
+    if not title:
+        return False
+    if "tetri bot" in title or title.startswith("tetribot"):
+        return False
+    return True
 
 
 def hide_self_from_x11(wid: Optional[int]) -> bool:
