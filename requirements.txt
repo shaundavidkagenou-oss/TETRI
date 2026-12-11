@@ -1,0 +1,15 @@
+# TETRI Bot — runtime dependencies
+#
+#   pip install -r requirements.txt
+#
+# numpy + Pillow are required on every platform.
+# The extra key-injection backends are optional: the bot picks whichever one
+# is importable (see `python main.py --doctor`).
+
+numpy>=1.24
+Pillow>=9.5
+mss>=9.0            ; python_version >= "3.8"
+
+# --- key presses + window focus -------------------------------------------
+pynput>=1.7.6       ; sys_platform == "win32" or sys_platform == "darwin"
+python-xlib>=0.33   ; sys_platform == "linux"
